@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { afterEach, describe, it, expect, vi } from 'vitest';
 import { check } from '../src/contract';
 import { plain, runPost } from '../src/discord';
 
@@ -136,64 +136,131 @@ describe('forum posts', () => {
     expect(storedMessage({})).toBeNull();
   });
 
-  it('saves the Discord receipt before scheduling a pending transactional Cresset copy', async () => {
-    const { publish } = await import('../src/chronicle');
-    const updates: unknown[][] = [];
-    const DB = { prepare: () => ({ bind: (...args: unknown[]) => ({ run: async () => { updates.push(args); } }) }) } as unknown as D1Database;
-    const previousFetch = globalThis.fetch, previousLog = console.log;
-    const comparisons: string[] = [];
-    const posts: string[] = [];
-    const receipts: unknown[][] = [];
-    const pending: Promise<unknown>[] = [];
-    let postResult!: (response: Response) => void;
-    const response = new Promise<Response>((resolve) => { postResult = resolve; });
-    const ctx = { waitUntil: (copy: Promise<unknown>) => { pending.push(copy); } };
-    try {
-      console.log = (row: string) => { comparisons.push(row); };
-      globalThis.fetch = (async (url: URL | string, init: RequestInit) => {
-        if (String(url).includes('discord.com')) return Response.json({ id: '77', channel_id: '77' });
-        posts.push(String(init.body));
-        receipts.push(updates.at(-1) ?? []);
-        return response;
-      }) as typeof fetch;
+  describe('chronicle publish notices', () => {
+    const row = { id: 'row-id', run_id: 'run-0001', status: 'posted', summary: JSON.stringify(summary), mod_version: '0.2.0' } as import('../src/chronicle').Row;
+
+    function setup() {
+      const updates: unknown[][] = [];
+      const DB = { prepare: () => ({ bind: (...args: unknown[]) => ({ run: async () => { updates.push(args); } }) }) } as unknown as D1Database;
       const env = {
-        DB, CHRONICLE_WEBHOOK: 'https://discord.com/api/webhooks/1/tok',
+        DB, CHRONICLE_WEBHOOK: 'https://discord.example.test/api/webhooks/1/tok',
         CRESSET_URL: 'https://cresset.example.test', CRESSET_TOKEN: 'stub', CRESSET_MODE: 'cresset',
       } as const;
-      const row = { id: 'row-id', status: 'posted', summary: JSON.stringify(summary), mod_version: '0.2.0' } as import('../src/chronicle').Row;
-      let completed = false;
-      const delivery = publish(env, row, ctx).then(() => { completed = true; });
-      await new Promise((resolve) => setTimeout(resolve, 0));
-      expect(completed).toBe(true);
-      await delivery;
-      expect(updates[0]).toEqual(['posted', '77/77', null, 'row-id']);
-      expect(pending).toHaveLength(1);
-      expect(receipts).toEqual([['posted', '77/77', null, 'row-id']]);
-      expect(comparisons).toHaveLength(0);
-      expect(JSON.parse(posts[0]!)).toEqual({
-        host: 'cloudflare', component: 'squire-chronicle', class: 'publish', scope: 'owner', kind: 'status',
-        category: 'community', severity: 5, title: 'Squire chronicle publish request',
-        fingerprint: 'squire-chronicle:row-id', description: 'Squire processed a request to publish a run.',
-      });
-      postResult(Response.json({ id: 'example-event', delivered: true }));
-      await Promise.all(pending);
-      expect(JSON.parse(comparisons[0]!)).toMatchObject({ mode: 'both', direct: { ok: true }, cresset: { id: 'example-event', ok: true } });
+      const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+      const fetcher = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('Unexpected fetch'));
+      return { env, updates, log, fetcher };
+    }
 
+    afterEach(() => {
+      vi.restoreAllMocks();
+      vi.useRealTimers();
+    });
+
+    it('posts successful chronicles to the Discord forum without sending a notice', async () => {
+      const { publish } = await import('../src/chronicle');
+      const { env, updates, log, fetcher } = setup();
+      fetcher.mockResolvedValueOnce(Response.json({ id: '77', channel_id: '77' }));
+      await publish(env, row);
+      expect(fetcher).toHaveBeenCalledOnce();
+      expect(String(fetcher.mock.calls[0]![0])).toContain(env.CHRONICLE_WEBHOOK);
+      expect(JSON.parse(String(fetcher.mock.calls[0]![1]?.body)).thread_name).toContain('Beren');
+      expect(updates).toEqual([['posted', '77/77', null, 'row-id']]);
+      expect(log).not.toHaveBeenCalled();
+    });
+
+    it.each(['cresset', 'both'] as const)('checkpoints a failed post before sending a fixed notice in mode %s', async (mode) => {
+      const { publish } = await import('../src/chronicle');
+      const { env, updates, log, fetcher } = setup();
+      fetcher.mockResolvedValueOnce(new Response('Private response text', { status: 503 }));
+      fetcher.mockImplementationOnce(async () => {
+        expect(updates).toEqual([['waiting', null, null, 'row-id']]);
+        return Response.json({ id: 'example-event', delivered: false, deduped: true }, { status: 200 });
+      });
+      await publish({ ...env, CRESSET_MODE: mode }, row);
+      expect(fetcher).toHaveBeenCalledTimes(2);
+      expect(JSON.parse(String(fetcher.mock.calls[1]![1]?.body))).toEqual({
+        host: 'cloudflare', component: 'squire-chronicle', class: 'publish', scope: 'owner', kind: 'alert',
+        category: 'community', severity: 5, title: 'Squire chronicle publish failed',
+        fingerprint: 'squire-chronicle:row-id', description: 'The Discord forum post failed and is waiting for retry.',
+      });
+      expect(log).not.toHaveBeenCalled();
+    });
+
+    it('logs the notice once after intake fails and does not retry it after the forum recovers', async () => {
+      const { publish } = await import('../src/chronicle');
+      const { env, log, fetcher } = setup();
+      fetcher.mockResolvedValueOnce(new Response(null, { status: 503 }));
+      fetcher.mockResolvedValueOnce(new Response(null, { status: 429 }));
+      await publish(env, row);
+      expect(log).toHaveBeenCalledExactlyOnceWith(JSON.stringify({
+        message: 'Squire chronicle publish failed', fingerprint: 'squire-chronicle:row-id',
+      }));
+      fetcher.mockResolvedValueOnce(Response.json({ id: '77', channel_id: '77' }));
+      await publish(env, { ...row, status: 'waiting' });
+      expect(fetcher).toHaveBeenCalledTimes(3);
+      expect(log).toHaveBeenCalledOnce();
+    });
+
+    it('keeps the admin review edit on Discord when the approved forum post fails', async () => {
+      const { applyDecision } = await import('../src/chronicle');
+      const { env, updates, log, fetcher } = setup();
+      const ADMIN_WEBHOOK = 'https://discord.example.test/api/webhooks/2/tok';
+      fetcher.mockResolvedValueOnce(new Response(null, { status: 503 }));
+      fetcher.mockResolvedValueOnce(Response.json({ id: '88' }));
+      fetcher.mockResolvedValueOnce(Response.json({ id: 'event-1' }, { status: 201 }));
+      const held = { ...row, status: 'held', checked: 1, review: 'pending', admin_message: '88' } as const;
+      expect(await applyDecision({ ...env, ADMIN_WEBHOOK }, held, 'post', 'reviewer')).toBe(true);
+      expect(updates[0]?.slice(0, 4)).toEqual(['waiting', null, 'post', 'reviewer']);
+      expect(fetcher.mock.calls.map(([url, init]) => [String(url).split('?')[0], init?.method])).toEqual([
+        [env.CHRONICLE_WEBHOOK, 'POST'], [`${ADMIN_WEBHOOK}/messages/88`, 'PATCH'], [`${env.CRESSET_URL}/v1/events`, 'POST'],
+      ]);
+      expect(log).not.toHaveBeenCalled();
+    });
+
+    it('logs failures directly with direct mode, unset mode, or missing or unreadable credentials', async () => {
+      const { publish } = await import('../src/chronicle');
+      const { env, log, fetcher } = setup();
+      fetcher.mockImplementation(async () => new Response(null, { status: 503 }));
       for (const settings of [
         { ...env, CRESSET_MODE: 'direct' },
         { ...env, CRESSET_MODE: undefined },
         { ...env, CRESSET_URL: undefined },
         { ...env, CRESSET_TOKEN: undefined },
+        { ...env, get CRESSET_TOKEN(): string { throw new Error('binding unavailable'); } },
       ] as const) {
-        await publish(settings, row, ctx);
+        await publish(settings, row);
       }
-      expect(updates).toHaveLength(5);
+      expect(fetcher).toHaveBeenCalledTimes(5);
+      expect(fetcher.mock.calls.every(([url]) => String(url).startsWith(env.CHRONICLE_WEBHOOK))).toBe(true);
+      expect(log).toHaveBeenCalledTimes(5);
+    });
+
+    it('checkpoints without waiting for intake and logs once when the request times out', async () => {
+      const { publish } = await import('../src/chronicle');
+      const { env, updates, log, fetcher } = setup();
+      const pending: Promise<unknown>[] = [];
+      const ctx = { waitUntil: (notice: Promise<unknown>) => { pending.push(notice); } };
+      const controller = new AbortController();
+      vi.useFakeTimers();
+      vi.spyOn(AbortSignal, 'timeout').mockImplementation((ms) => {
+        setTimeout(() => controller.abort(), ms);
+        return controller.signal;
+      });
+      fetcher.mockResolvedValueOnce(new Response(null, { status: 503 }));
+      fetcher.mockImplementationOnce((_url, init) => new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(controller.signal.reason), { once: true });
+      }));
+      await publish(env, row, ctx);
+      expect(updates).toEqual([['waiting', null, null, 'row-id']]);
       expect(pending).toHaveLength(1);
-      expect(posts).toHaveLength(1);
-    } finally {
-      globalThis.fetch = previousFetch;
-      console.log = previousLog;
-    }
+      await vi.advanceTimersByTimeAsync(3999);
+      expect(log).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      await Promise.all(pending);
+      await vi.runAllTimersAsync();
+      expect(log).toHaveBeenCalledOnce();
+      expect(fetcher).toHaveBeenCalledTimes(2);
+    });
   });
 
   it('keeps a failed post waiting, out of the daily count, and sends it on retry', async () => {

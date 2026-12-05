@@ -43,7 +43,7 @@ A batch can be at most 32 KB at the Summary level, 1 MB at Decisions and 1.5 MB 
 
 Before a chronicle post, the persona's name, race, class, cause of death and top kills go to TypeSafe's Jev model. Two yes-or-no questions decide what happens: is the name unfit to show, and is the rest unfit to show. At 0.35 or above, the name becomes An unnamed adventurer or the run is held. Ten more questions, one per category for the name and one for the rest, only name the reason: a slur or hate, sexual content, harassment, contact details, or an advertisement. With no TYPESAFE_API_KEY secret, or no answer from Jev, the run is held too.
 
-Set `CRESSET_MODE` to `both` or `cresset` and supply `CRESSET_URL` and `CRESSET_TOKEN` to compare chronicle publishes with Cresset. The Worker publishes through Discord and updates the database first. Worker logs carry both outcomes. The Cresset events API receives a tier 5 publish receipt without player or run content. The Discord webhook supplies the message ID needed to edit or delete the original post.
+Community chronicle posts stay in the Discord forum, and the Worker stores the message ID for edits and deletions. For publish failures, set `CRESSET_MODE` to `cresset`, set `CRESSET_URL`, and supply the `CRESSET_TOKEN` secret. Legacy mode `both` acts as `cresset`. After recording the waiting state, the Worker sends a tier 5 failure notice to Cresset with no player or run text. An acknowledged notice needs no Worker log entry. The Worker logs the notice if Cresset is unconfigured, refuses the event, or fails to respond within four seconds. It never queues the notice for later delivery to Cresset.
 
 ## Admin review and the chronicle reply
 
