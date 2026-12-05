@@ -76,7 +76,7 @@ async function receive(request: Request, env: Env, ctx: ExecutionContext): Promi
   if (!inserted.meta.changes) {
     const earlier = ended ? await rowFor(env, b.install_id, b.run_id) : null;
     // A copy of the final batch is a good moment to send a post that failed the first time.
-    if (earlier && (earlier.status === 'waiting' || earlier.status === 'waiting_without_name')) ctx.waitUntil(publish(env, earlier));
+    if (earlier && (earlier.status === 'waiting' || earlier.status === 'waiting_without_name')) ctx.waitUntil(publish(env, earlier, ctx));
     return json(200, { ok: true, duplicate: true, ...(earlier ? { chronicle: chronicleOf(earlier) } : {}) });
   }
   if (hasBlob) {
@@ -87,7 +87,7 @@ async function receive(request: Request, env: Env, ctx: ExecutionContext): Promi
   // happens to it; Discord is posted to after the reply.
   let row: Row | null = ended ? await decide(env, b) : null;
   if (ended && !row) row = await rowFor(env, b.install_id, b.run_id);
-  else if (row) ctx.waitUntil(publish(env, row));
+  else if (row) ctx.waitUntil(publish(env, row, ctx));
   return json(202, { ok: true, id, level: b.level, ...(row ? { chronicle: chronicleOf(row) } : {}) });
 }
 
@@ -110,7 +110,7 @@ async function erase(env: Env, install: string): Promise<Response> {
 const html = (body: string, status = 200) => new Response(body, { status, headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'x-frame-options': 'DENY' } });
 
 /** The review page and the screen export. Both need a valid Cloudflare Access token for the /admin app. */
-async function admin(request: Request, env: Env, url: URL): Promise<Response> {
+async function admin(request: Request, env: Env, url: URL, ctx: ExecutionContext): Promise<Response> {
   const who = await accessIdentity(request, env.ACCESS_TEAM, env.ACCESS_AUD);
   if (!who) return new Response('Sign in through Cloudflare Access to use this page.', { status: 403 });
   if (url.pathname === '/admin/api/screens' && request.method === 'GET') {
@@ -130,7 +130,7 @@ async function admin(request: Request, env: Env, url: URL): Promise<Response> {
     // The form only ever posts from this host, so a post from anywhere else is refused.
     if (request.headers.get('origin') !== SITE) return new Response('Refused: this form only works from squire.rpgm.tools.', { status: 403 });
     const decision = String((await request.formData()).get('decision') ?? '') as Decision;
-    if (row) await applyDecision(env, row, decision, who);
+    if (row) await applyDecision(env, row, decision, who, ctx);
     return new Response(null, { status: 303, headers: { location: url.pathname } });
   }
   return html(reviewPage(row, who), row ? 200 : 404);
@@ -152,7 +152,7 @@ export default {
       return new Response(privacyPage(Number(env.RETENTION_DAYS ?? 180)), { headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'public, max-age=300' } });
     }
     if (url.pathname === '/v1/batches') return request.method === 'POST' ? receive(request, env, ctx) : refuse(405, 'Use POST to send a batch.');
-    if (url.pathname.startsWith('/admin')) return admin(request, env, url);
+    if (url.pathname.startsWith('/admin')) return admin(request, env, url, ctx);
     const m = url.pathname.match(INSTALL);
     if (m) {
       if (request.method === 'GET') return describe(env, m[1]!);
@@ -161,8 +161,8 @@ export default {
     }
     return refuse(404, 'Not found. Batches go to POST /v1/batches.');
   },
-  async scheduled(event: ScheduledController, env: Env): Promise<void> {
-    if (event.cron === RETRY_CRON) await retryWaiting(env);
+  async scheduled(event: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
+    if (event.cron === RETRY_CRON) await retryWaiting(env, undefined, ctx);
     else await sweep(env);
   },
 } satisfies ExportedHandler<Env>;

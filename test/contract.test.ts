@@ -136,6 +136,66 @@ describe('forum posts', () => {
     expect(storedMessage({})).toBeNull();
   });
 
+  it('saves the Discord receipt before scheduling a pending transactional Cresset copy', async () => {
+    const { publish } = await import('../src/chronicle');
+    const updates: unknown[][] = [];
+    const DB = { prepare: () => ({ bind: (...args: unknown[]) => ({ run: async () => { updates.push(args); } }) }) } as unknown as D1Database;
+    const previousFetch = globalThis.fetch, previousLog = console.log;
+    const comparisons: string[] = [];
+    const posts: string[] = [];
+    const receipts: unknown[][] = [];
+    const pending: Promise<unknown>[] = [];
+    let postResult!: (response: Response) => void;
+    const response = new Promise<Response>((resolve) => { postResult = resolve; });
+    const ctx = { waitUntil: (copy: Promise<unknown>) => { pending.push(copy); } };
+    try {
+      console.log = (row: string) => { comparisons.push(row); };
+      globalThis.fetch = (async (url: URL | string, init: RequestInit) => {
+        if (String(url).includes('discord.com')) return Response.json({ id: '77', channel_id: '77' });
+        posts.push(String(init.body));
+        receipts.push(updates.at(-1) ?? []);
+        return response;
+      }) as typeof fetch;
+      const env = {
+        DB, CHRONICLE_WEBHOOK: 'https://discord.com/api/webhooks/1/tok',
+        CRESSET_URL: 'https://cresset.example.test', CRESSET_TOKEN: 'stub', CRESSET_MODE: 'cresset',
+      } as const;
+      const row = { id: 'row-id', status: 'posted', summary: JSON.stringify(summary), mod_version: '0.2.0' } as import('../src/chronicle').Row;
+      let completed = false;
+      const delivery = publish(env, row, ctx).then(() => { completed = true; });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(completed).toBe(true);
+      await delivery;
+      expect(updates[0]).toEqual(['posted', '77/77', null, 'row-id']);
+      expect(pending).toHaveLength(1);
+      expect(receipts).toEqual([['posted', '77/77', null, 'row-id']]);
+      expect(comparisons).toHaveLength(0);
+      expect(JSON.parse(posts[0]!)).toEqual({
+        host: 'cloudflare', component: 'squire-chronicle', class: 'publish', scope: 'owner', kind: 'status',
+        category: 'community', severity: 5, title: 'Squire chronicle publish request',
+        fingerprint: 'squire-chronicle:row-id', description: 'Squire processed a request to publish a run.',
+      });
+      postResult(Response.json({ id: 'example-event', delivered: true }));
+      await Promise.all(pending);
+      expect(JSON.parse(comparisons[0]!)).toMatchObject({ mode: 'both', direct: { ok: true }, cresset: { id: 'example-event', ok: true } });
+
+      for (const settings of [
+        { ...env, CRESSET_MODE: 'direct' },
+        { ...env, CRESSET_MODE: undefined },
+        { ...env, CRESSET_URL: undefined },
+        { ...env, CRESSET_TOKEN: undefined },
+      ] as const) {
+        await publish(settings, row, ctx);
+      }
+      expect(updates).toHaveLength(5);
+      expect(pending).toHaveLength(1);
+      expect(posts).toHaveLength(1);
+    } finally {
+      globalThis.fetch = previousFetch;
+      console.log = previousLog;
+    }
+  });
+
   it('keeps a failed post waiting, out of the daily count, and sends it on retry', async () => {
     const { publish, chronicleOf } = await import('../src/chronicle');
     const updates: unknown[][] = [];

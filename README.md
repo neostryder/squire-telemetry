@@ -43,6 +43,8 @@ A batch can be at most 32 KB at the Summary level, 1 MB at Decisions and 1.5 MB 
 
 Before a chronicle post, the persona's name, race, class, cause of death and top kills go to TypeSafe's Jev model. Two yes-or-no questions decide what happens: is the name unfit to show, and is the rest unfit to show. At 0.35 or above, the name becomes An unnamed adventurer or the run is held. Ten more questions, one per category for the name and one for the rest, only name the reason: a slur or hate, sexual content, harassment, contact details, or an advertisement. With no TYPESAFE_API_KEY secret, or no answer from Jev, the run is held too.
 
+Set `CRESSET_MODE` to `both` or `cresset` and supply `CRESSET_URL` and `CRESSET_TOKEN` to compare chronicle publishes with Cresset. The Worker publishes through Discord and updates the database first. Worker logs carry both outcomes. The Cresset events API receives a tier 5 publish receipt without player or run content. The Discord webhook supplies the message ID needed to edit or delete the original post.
+
 ## Admin review and the chronicle reply
 
 When Jev flags a run, or cannot answer, the run goes to a private admin channel through a second webhook, ADMIN_WEBHOOK, with the reason and a Review button. The review page lives under /admin, behind Cloudflare Access, and lets an admin post the run, add the hidden name back, or keep it off Discord. The Worker checks the Access token itself as well, so a request that reaches it some other way is refused. GET /admin/api/screens returns each check's input, Jev's scores and the review, so a local model can be trained on them.

@@ -42,6 +42,9 @@ export interface ChronicleEnv {
   DB: D1Database;
   CHRONICLE_WEBHOOK?: string;
   ADMIN_WEBHOOK?: string;
+  CRESSET_URL?: string;
+  CRESSET_TOKEN?: string;
+  CRESSET_MODE?: 'direct' | 'both' | 'cresset';
   TYPESAFE_API_KEY?: string;
 }
 
@@ -149,6 +152,51 @@ async function hook(url: string | undefined, method: 'POST' | 'PATCH' | 'DELETE'
   }
 }
 
+async function postChronicle(env: ChronicleEnv, body: Record<string, unknown>) {
+  const start = Date.now();
+  const message = await hook(env.CHRONICLE_WEBHOOK, 'POST', null, body);
+  return { message, direct: { ok: Boolean(message), configured: Boolean(env.CHRONICLE_WEBHOOK), ms: Date.now() - start } };
+}
+
+type ChronicleReceipt = Awaited<ReturnType<typeof postChronicle>>;
+
+function queueComparison(env: ChronicleEnv, id: string, receipt: ChronicleReceipt | undefined, ctx?: Pick<ExecutionContext, 'waitUntil'>): void {
+  const { CRESSET_URL: url, CRESSET_TOKEN: token, CRESSET_MODE: mode } = env;
+  if (!ctx || !receipt || !url?.trim() || !token?.trim() || (mode !== 'both' && mode !== 'cresset')) return;
+  ctx.waitUntil(compareChronicle(url, token, id, receipt.direct));
+}
+
+async function compareChronicle(url: string, token: string, id: string, direct: ChronicleReceipt['direct']): Promise<void> {
+  const title = 'Squire chronicle publish request';
+  const key = `squire-chronicle:${id}`;
+  const started = Date.now();
+  let cresset: { ok: boolean; status?: number; id?: string; delivered?: boolean; deduped?: boolean };
+  try {
+    const endpoint = new URL('/v1/events', url);
+    if (endpoint.protocol !== 'https:' || endpoint.username || endpoint.password) throw new Error('Invalid Cresset URL');
+    const response = await fetch(endpoint, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+      body: JSON.stringify({
+        host: 'cloudflare', component: 'squire-chronicle', class: 'publish', scope: 'owner', kind: 'status',
+        category: 'community', severity: 5, title, fingerprint: key, description: 'Squire processed a request to publish a run.',
+      }),
+      redirect: 'error',
+      signal: AbortSignal.timeout(4000),
+    });
+    const result = response.ok ? await response.json() as { id?: string; delivered?: boolean; deduped?: boolean } : {};
+    if (!response.ok) void response.body?.cancel().catch(() => {});
+    const eventId = typeof result.id === 'string' && /^[a-z0-9_-]{1,128}$/i.test(result.id) && !result.id.includes(token) ? result.id : undefined;
+    cresset = { ok: response.ok && Boolean(eventId), status: response.status, id: eventId, delivered: result.delivered === true, deduped: result.deduped === true };
+  } catch {
+    cresset = { ok: false };
+  }
+  console.log(JSON.stringify({
+    ts: new Date().toISOString(), sender: 'squire-chronicle', mode: 'both', key, title,
+    direct, cresset: { ...cresset, ms: Date.now() - started }, spooled: false,
+  }));
+}
+
 const TITLES: Record<Decision, string> = {
   show_name: 'Name added back', keep_name_hidden: 'Name kept hidden', post: 'Posted', post_without_name: 'Posted without the name', keep: 'Kept off Discord',
 };
@@ -182,24 +230,27 @@ export function adminPost(r: Row): Record<string, unknown> {
  * Sends the public post and, for a flagged run, the #admins post, then records their message ids. A public post
  * that fails leaves the run waiting, and retryWaiting() sends it again; a post already made is not repeated.
  */
-export async function publish(env: ChronicleEnv, r: Row): Promise<void> {
+export async function publish(env: ChronicleEnv, r: Row, ctx?: Pick<ExecutionContext, 'waitUntil'>): Promise<void> {
   if (r.status === 'over_limit') return;
   const s = summaryOf(r);
   const owed = intended(r.status);
   let status = owed, pub = r.public_message;
+  let receipt: ChronicleReceipt | undefined;
   if (owed !== 'held' && !pub) {
-    pub = await hook(env.CHRONICLE_WEBHOOK, 'POST', null, runPost(s, r.mod_version, owed === 'posted_without_name'));
+    receipt = await postChronicle(env, runPost(s, r.mod_version, owed === 'posted_without_name'));
+    pub = receipt.message;
     if (!pub && env.CHRONICLE_WEBHOOK) status = waitingFor(owed);
   }
   const adm = r.admin_message ?? (r.review === 'pending' ? await hook(env.ADMIN_WEBHOOK, 'POST', null, adminPost(r)) : null);
   await env.DB.prepare('UPDATE screens SET status = ?, public_message = ?, admin_message = ? WHERE id = ?').bind(status, pub, adm, r.id).run();
+  queueComparison(env, r.id, receipt, ctx);
 }
 
 /** Sends again every recent run whose Discord post failed, oldest first. */
-export async function retryWaiting(env: ChronicleEnv, limit = 20): Promise<number> {
+export async function retryWaiting(env: ChronicleEnv, limit = 20, ctx?: Pick<ExecutionContext, 'waitUntil'>): Promise<number> {
   const rows = (await env.DB.prepare("SELECT * FROM screens WHERE status IN ('waiting', 'waiting_without_name') AND created_at > ? ORDER BY created_at LIMIT ?")
     .bind(Date.now() - RETRY_FOR_MS, limit).all<Row>()).results;
-  for (const r of rows) await publish(env, r);
+  for (const r of rows) await publish(env, r, ctx);
   return rows.length;
 }
 
@@ -212,16 +263,21 @@ export function choices(r: Row): Decision[] {
 }
 
 /** Applies an admin's decision: posts or edits the public message, then updates the #admins message. */
-export async function applyDecision(env: ChronicleEnv, r: Row, d: Decision, reviewer: string): Promise<boolean> {
+export async function applyDecision(env: ChronicleEnv, r: Row, d: Decision, reviewer: string, ctx?: Pick<ExecutionContext, 'waitUntil'>): Promise<boolean> {
   if (!choices(r).includes(d)) return false;
   const s = summaryOf(r);
   let status = r.status, pub = r.public_message;
+  let receipt: ChronicleReceipt | undefined;
   if (d === 'show_name') {
     if (pub) await hook(env.CHRONICLE_WEBHOOK, 'PATCH', pub, runPost(s, r.mod_version, false));
-    else pub = await hook(env.CHRONICLE_WEBHOOK, 'POST', null, runPost(s, r.mod_version, false));
+    else {
+      receipt = await postChronicle(env, runPost(s, r.mod_version, false));
+      pub = receipt.message;
+    }
     status = pub ? 'posted' : 'waiting';
   } else if (d === 'post' || d === 'post_without_name') {
-    pub = await hook(env.CHRONICLE_WEBHOOK, 'POST', null, runPost(s, r.mod_version, d === 'post_without_name'));
+    receipt = await postChronicle(env, runPost(s, r.mod_version, d === 'post_without_name'));
+    pub = receipt.message;
     const owed: Status = d === 'post' ? 'posted' : 'posted_without_name';
     status = pub ? owed : waitingFor(owed);
   }
@@ -229,6 +285,7 @@ export async function applyDecision(env: ChronicleEnv, r: Row, d: Decision, revi
   await env.DB.prepare("UPDATE screens SET status = ?, public_message = ?, review = 'done', decision = ?, reviewer = ?, reviewed_at = ? WHERE id = ?")
     .bind(done.status, done.public_message, d, reviewer, done.reviewed_at, r.id).run();
   if (r.admin_message) await hook(env.ADMIN_WEBHOOK, 'PATCH', r.admin_message, adminPost(done));
+  queueComparison(env, r.id, receipt, ctx);
   return true;
 }
 
